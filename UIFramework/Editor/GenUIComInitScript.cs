@@ -1,4 +1,4 @@
-﻿#define FAIRY_GUI
+﻿// #define FAIRY_GUI
 
 using System;
 using System.Collections.Generic;

@@ -7,6 +7,14 @@ using System.Reflection;
 
 namespace UIFramework.Core
 {
+    /// <summary>Optional background snapshot for a popup window.</summary>
+    public interface IPopupBackgroundBlur
+    {
+        // A dedicated capture component on an object that stays active while the popup is hidden.
+        PopupBackgroundBlur BackgroundBlur { get; }
+        void SetBackgroundSnapshot(UnityEngine.RenderTexture snapshot);
+    }
+
     /// <summary>
     /// UI管理基类
     /// 在C#侧实现的好处是可以同时管理Lua和C#实现的UI逻辑
@@ -33,6 +41,8 @@ namespace UIFramework.Core
             public bool IsInstantiated;
 
             public float ActiveTicks;
+            public bool IsCapturingBackground;
+            public PopupBackgroundBlur BackgroundCapture;
 
             /// <summary>
             /// 是否处于正在加载
@@ -158,7 +168,7 @@ namespace UIFramework.Core
         {
             if (windowInfoDict.TryGetValue(name, out var windowInfo))
             {
-                if (windowInfo.IsInstantiating || windowInfo.IsActive || windowInfo.IsClosing ||
+                if (windowInfo.IsCapturingBackground || windowInfo.IsInstantiating || windowInfo.IsActive || windowInfo.IsClosing ||
                     windowInfo.IsDestroying)
                     return;
 
@@ -214,7 +224,7 @@ namespace UIFramework.Core
                     }
                 }
 
-                OpenWindowReally(windowInfo, layer, closeOthers, popupWindows);
+                OpenWindowWithBackground(windowInfo, layer, closeOthers, popupWindows);
             }
         }
 
@@ -231,6 +241,12 @@ namespace UIFramework.Core
         {
             if (windowInfoDict.TryGetValue(name, out var windowInfo))
             {
+                if (windowInfo.IsCapturingBackground)
+                {
+                    ReleaseBackgroundSnapshot(windowInfo);
+                    return;
+                }
+
                 if (windowInfo.IsInstantiating)
                 {
                     CancelInstantiatingAsyncTask(windowInfo);
@@ -339,6 +355,8 @@ namespace UIFramework.Core
                 updatableWindows.Remove(windowInfo);
 
                 windowInfo.IsDestroying = true;
+                if (windowInfo.IsCapturingBackground)
+                    ReleaseBackgroundSnapshot(windowInfo);
 
                 var index = windowStack.IndexOf(name);
 
@@ -481,7 +499,7 @@ namespace UIFramework.Core
                     windowInfo.IsInstantiated = true;
                     windowInfo.IsInstantiating = false;
 
-                    OpenWindowReally(windowInfo, task.layer, task.closeOthers, task.popupWindows);
+                    OpenWindowWithBackground(windowInfo, task.layer, task.closeOthers, task.popupWindows);
                 }
             }
 
@@ -496,7 +514,7 @@ namespace UIFramework.Core
                 {
                     windowInfo.ActiveTicks = UnityEngine.Time.time;
                 }
-                else if (UnityEngine.Time.time - windowInfo.ActiveTicks > DestroyThresholdSeconds)
+                else if (!windowInfo.IsCapturingBackground && UnityEngine.Time.time - windowInfo.ActiveTicks > DestroyThresholdSeconds)
                 {
                     DestroyWindow(windowInfo.Name, false, false, false, false);
                 }
@@ -542,6 +560,44 @@ namespace UIFramework.Core
                     break;
                 }
             }
+        }
+
+        private void OpenWindowWithBackground(WindowInfo info, int layer, bool closeOthers, bool popupWindows)
+        {
+            if (!info.IsBackground && info.Inst is IPopupBackgroundBlur popup && popup.BackgroundBlur != null)
+            {
+                var capture = popup.BackgroundBlur;
+                info.IsCapturingBackground = true;
+                info.BackgroundCapture = capture;
+                if (capture.TryCapture(snapshot =>
+                    {
+                        if (!info.IsCapturingBackground)
+                            return;
+
+                        info.IsCapturingBackground = false;
+                        popup.SetBackgroundSnapshot(snapshot);
+                        OpenWindowReally(info, layer, closeOthers, popupWindows);
+                    }))
+                    return;
+
+                info.IsCapturingBackground = false;
+                info.BackgroundCapture = null;
+            }
+
+            OpenWindowReally(info, layer, closeOthers, popupWindows);
+        }
+
+        private void ReleaseBackgroundSnapshot(WindowInfo info)
+        {
+            var capture = info.BackgroundCapture;
+            info.BackgroundCapture = null;
+            info.IsCapturingBackground = false;
+            if (capture == null)
+                return;
+
+            if (info.Inst is IPopupBackgroundBlur popup)
+                popup.SetBackgroundSnapshot(null);
+            capture.ReleaseSnapshot();
         }
 
         protected virtual void OpenWindowReally(WindowInfo info, int layer, bool closeOthers, bool popupWindows)
@@ -613,6 +669,7 @@ namespace UIFramework.Core
             var ui = windowInfo.Inst.ui;
             windowInfo.Inst.OnDisable();
             Deactivate(ui);
+            ReleaseBackgroundSnapshot(windowInfo);
             windowInfo.IsActive = false;
             windowInfo.IsClosing = false;
         }
@@ -620,6 +677,7 @@ namespace UIFramework.Core
         protected virtual void InternalDestroy(WindowInfo windowInfo)
         {
             var ui = windowInfo.Inst.ui;
+            ReleaseBackgroundSnapshot(windowInfo);
             windowInfo.Inst.OnDestroy();
             Destroy(ui, windowInfo.Name, windowInfo.Dependencies);
             windowInfo.Inst = null;
