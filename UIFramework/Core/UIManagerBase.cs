@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
-using System.Threading.Tasks;
 // using UnityEngine;
 // using Debug = UnityEngine.Debug;
 
@@ -50,26 +49,14 @@ namespace UIFramework.Core
             /// </summary>
             public bool IsDestroying;
 
-            public Action WaitForClose;
-
-            public WindowInfo()
-            {
-                WaitForClose = () =>
-                {
-                    while (IsClosing)
-                    {
-                        // ignore
-                        // Debug.LogError($"Waiting for close {Name}");
-                    }
-                };
-            }
         }
 
-        protected class WindowInstantingAsyncTask
+        protected class WindowInstantiatingAsyncTasksAsyncTask
         {
             public WindowInfo info;
 
             public UI ui;
+            public bool cancelled;
             public IWindow<UI> inst;
 
             public int layer;
@@ -80,7 +67,7 @@ namespace UIFramework.Core
 
         private readonly List<string> windowStack = new List<string>();
 
-        private List<WindowInstantingAsyncTask> instantingAsyncTasks = new List<WindowInstantingAsyncTask>();
+        private List<WindowInstantiatingAsyncTasksAsyncTask> instantiatingAsyncTasks = new List<WindowInstantiatingAsyncTasksAsyncTask>();
 
         private readonly List<WindowInfo> windowInsts = new List<WindowInfo>();
         private readonly List<WindowInfo> updatableWindows = new List<WindowInfo>();
@@ -93,7 +80,7 @@ namespace UIFramework.Core
         public virtual void Init()
         {
             // 关闭时 播放关闭动画完毕时调用
-            cachedInternalClose = InternalClose;
+            cachedInternalClose = InternalCloseDestroyIfNecessary;
 
             // 销毁时 播放关闭动画完毕时调用
             cachedInternalCloseDestroy = InternalClose;
@@ -144,7 +131,7 @@ namespace UIFramework.Core
 #if UNITY_EDITOR
             if (windowInfoDict.ContainsKey(name))
             {
-                Debug.LogError($"Duplicate window name {name} !!!");
+                UnityEngine.Debug.LogError($"Duplicate window name {name} !!!");
                 return;
             }
 #endif
@@ -205,7 +192,7 @@ namespace UIFramework.Core
                     }
                     else
                     {
-                        var task = new WindowInstantingAsyncTask
+                        var task = new WindowInstantiatingAsyncTasksAsyncTask
                         {
                             info = windowInfo,
                             inst = inst,
@@ -214,9 +201,15 @@ namespace UIFramework.Core
                             closeOthers = closeOthers,
                             popupWindows = popupWindows,
                         };
-                        instantingAsyncTasks.Add(task);
+                        instantiatingAsyncTasks.Add(task);
                         InstantiateAsync(windowInfo.Name, windowInfo.Dependencies,
-                            ui => task.ui = ui);
+                            ui =>
+                            {
+                                if (!task.cancelled)
+                                    task.ui = ui;
+                                else if (ui != null)
+                                    Destroy(ui, windowInfo.Name, windowInfo.Dependencies);
+                            });
                         return;
                     }
                 }
@@ -315,7 +308,7 @@ namespace UIFramework.Core
                 }
                 else
                 {
-                    InternalClose(windowInfo);
+                    InternalCloseDestroyIfNecessary(windowInfo);
                 }
             }
         }
@@ -328,7 +321,7 @@ namespace UIFramework.Core
         /// <param name="removeWindowStackOnlyTop"></param>
         /// <param name="openLastClosedBgWin"></param>
         /// <param name="playCloseAnim"></param>
-        public async void DestroyWindow(string name, bool removeWindowStack = true,
+        public void DestroyWindow(string name, bool removeWindowStack = true,
             bool removeWindowStackOnlyTop = true, bool openLastClosedBgWin = true, bool playCloseAnim = true)
         {
             if (windowInfoDict.TryGetValue(name, out var windowInfo))
@@ -406,24 +399,21 @@ namespace UIFramework.Core
                     }
                 }
 
+                // An existing close finishes the pending destruction in InternalCloseDestoryIfNecessary.
+                if (windowInfo.IsClosing || !windowInfo.IsDestroying)
+                    return;
+
                 if (windowInfo.IsActive)
                 {
-                    if (windowInfo.IsClosing)
-                    {
-                        await Task.Run(windowInfo.WaitForClose);
-                    }
-                    else
-                    {
-                        windowInfo.IsClosing = true;
+                    windowInfo.IsClosing = true;
 
-                        if (playCloseAnim)
-                        {
-                            PlayCloseAnimation(windowInfo, cachedInternalCloseDestroy);
-                            return;
-                        }
-
-                        InternalClose(windowInfo);
+                    if (playCloseAnim)
+                    {
+                        PlayCloseAnimation(windowInfo, cachedInternalCloseDestroy);
+                        return;
                     }
+
+                    InternalClose(windowInfo);
                 }
 
                 InternalDestroy(windowInfo);
@@ -473,12 +463,15 @@ namespace UIFramework.Core
 
         public virtual void Update()
         {
-            if (instantingAsyncTasks.Count > 0)
+            if (instantiatingAsyncTasks.Count > 0)
             {
-                var task = instantingAsyncTasks[0];
+                var task = instantiatingAsyncTasks[0];
                 var ui = task.ui;
                 if (ui != null)
                 {
+                    instantiatingAsyncTasks.RemoveAt(0);
+                    task.ui = default;
+
                     var windowInfo = task.info;
                     var inst = task.inst;
                     inst.OnCreate(ui);
@@ -489,7 +482,6 @@ namespace UIFramework.Core
                     windowInfo.IsInstantiating = false;
 
                     OpenWindowReally(windowInfo, task.layer, task.closeOthers, task.popupWindows);
-                    instantingAsyncTasks.RemoveAt(0);
                 }
             }
 
@@ -502,9 +494,9 @@ namespace UIFramework.Core
                 var windowInfo = windowInsts[i];
                 if (windowInfo.IsActive)
                 {
-                    windowInfo.ActiveTicks = Time.time;
+                    windowInfo.ActiveTicks = UnityEngine.Time.time;
                 }
-                else if (Time.time - windowInfo.ActiveTicks > DestroyThresholdSeconds)
+                else if (UnityEngine.Time.time - windowInfo.ActiveTicks > DestroyThresholdSeconds)
                 {
                     DestroyWindow(windowInfo.Name, false, false, false, false);
                 }
@@ -519,18 +511,24 @@ namespace UIFramework.Core
 
         protected virtual void CancelInstantiatingAsyncTask(WindowInfo info)
         {
-            var removed = false;
-            for (int i = instantingAsyncTasks.Count - 1; i >= 0; i--)
+            for (var i = 0; i < instantiatingAsyncTasks.Count; i++)
             {
-                if (instantingAsyncTasks[i].info == info)
-                {
-                    instantingAsyncTasks.RemoveAt(i);
-                    info.IsInstantiating = false;
-                    removed = true;
-                }
-            }
+                var task = instantiatingAsyncTasks[i];
+                if (task.info != info)
+                    continue;
 
-            Debug.Assert(removed, $"Err Cancel AsyncTask {info.Name} !!!");
+                task.cancelled = true;
+                instantiatingAsyncTasks.RemoveAt(i);
+                info.IsInstantiating = false;
+                if (info.IsUpdatable)
+                    updatableWindows.Remove(info);
+
+                var ui = task.ui;
+                task.ui = default;
+                if (ui != null)
+                    Destroy(ui, info.Name, info.Dependencies);
+                return;
+            }
         }
 
         protected virtual void OpenLastClosedBgWindow(int index, bool popWindow)
@@ -551,7 +549,7 @@ namespace UIFramework.Core
             windowInsts.Remove(info);
             windowInsts.Add(info);
 
-            info.ActiveTicks = Time.time;
+            info.ActiveTicks = UnityEngine.Time.time;
 
             AddWindowToLayer(info.Inst.ui, layer);
 
@@ -601,6 +599,13 @@ namespace UIFramework.Core
             Activate(windowInfo.Inst.ui);
             windowInfo.IsActive = true;
             windowInfo.Inst.OnEnable();
+        }
+
+        private void InternalCloseDestroyIfNecessary(WindowInfo windowInfo)
+        {
+            InternalClose(windowInfo);
+            if (windowInfo.IsDestroying)
+                InternalDestroy(windowInfo);
         }
 
         protected virtual void InternalClose(WindowInfo windowInfo)
@@ -665,7 +670,7 @@ namespace UIFramework.Core
         /// </summary>
         /// <param name="name">ui名称</param>
         /// <param name="dependencies">依赖资源</param>
-        /// <returns></returns>
+        /// <param name="callback">在 Unity 主线程回调一次，并交付本次请求持有的 UI 实例。</param>
         protected abstract void InstantiateAsync(string name, string[] dependencies, Action<UI> callback);
 
         /// <summary>
